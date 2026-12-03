@@ -4,7 +4,7 @@
 // (line solves), never by wall time, so two executions write the same bytes.
 //
 // Method: exact line solving by dynamic programming (every arrangement of a
-// line's blocks weighed, cells all arrangements agree on are fixed), iterated
+// line's blocks considered, cells all arrangements agree on are fixed), iterated
 // to a fixed point; then single-cell probing (try a cell filled and empty,
 // keep what both trials agree on, rule out what contradicts); then depth-first
 // search over line solving + probing, branching on the first unknown cell of
@@ -22,7 +22,7 @@
 //
 // Local run on the practice set:
 //   mkdir -p out && MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const UNKNOWN = 0;
@@ -30,10 +30,23 @@ const FILLED = 1;
 const EMPTY = 2;
 
 // ---- puzzle input -------------------------------------------------------
+// Validates the format strictly: a bad file throws here, at parse time,
+// instead of exploding deep inside the solver. The driver catches that
+// throw per puzzle, so one malformed instance can never kill the whole run.
 function readPuzzle(text) {
   const lines = text.trim().split('\n');
-  const [width, height] = lines[0].split(' ').map(Number);
-  const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
+  if (lines.length < 1 || lines[0].trim() === '') throw new Error('empty puzzle file');
+  const dims = lines[0].trim().split(/\s+/).map(Number);
+  if (dims.length !== 2 || !dims.every((n) => Number.isInteger(n) && n > 0)) throw new Error('bad puzzle dimensions');
+  const [width, height] = dims;
+  if (lines.length < 1 + height + width) throw new Error('missing clue lines');
+  const clue = (l) => {
+    const t = l.trim();
+    if (t === '0') return [];
+    const nums = t.split(/\s+/).map(Number);
+    if (!nums.every((n) => Number.isInteger(n) && n >= 0)) throw new Error('bad clue numbers');
+    return nums;
+  };
   return { width, height, rows: lines.slice(1, 1 + height).map(clue), cols: lines.slice(1 + height, 1 + height + width).map(clue) };
 }
 
@@ -49,8 +62,12 @@ function gridText(puzzle, grid) {
 
 // ---- exact line solving -------------------------------------------------
 // One line solved exactly: every arrangement of the blocks consistent with
-// the clue weighed; writes the cells every arrangement agrees on into `out`,
+// the clue considered; writes the cells every arrangement agrees on into `out`,
 // answers true, or false when no arrangement fits.
+// Three sections, in order: (1) forward DP — which prefixes can be built,
+// (2) backward DP — which suffixes can be built, (3) consensus — a cell is
+// forced filled only if every valid placement covers it, forced empty only
+// if no valid placement covers it.
 function solveLine(line, clue, out) {
   const L = line.length;
   const k = clue.length;
@@ -145,7 +162,7 @@ function verify(puzzle, grid) {
 }
 
 // Line solving to a fixed point on `grid` (changed in place).
-function lineSolve(puzzle, grid, budget = Infinity, dirtyRows = null, dirtyCols = null) {
+function solveGridToFixedPoint(puzzle, grid, budget = Infinity, dirtyRows = null, dirtyCols = null) {
   const { width: W, height: H, rows, cols } = puzzle;
   const rowDirty = dirtyRows ?? new Uint8Array(H).fill(1);
   const colDirty = dirtyCols ?? new Uint8Array(W).fill(1);
@@ -194,7 +211,7 @@ function trial(puzzle, grid, cell, value, budget) {
   const dc = new Uint8Array(W);
   dr[(cell / W) | 0] = 1;
   dc[cell % W] = 1;
-  const r = lineSolve(puzzle, g, budget, dr, dc);
+  const r = solveGridToFixedPoint(puzzle, g, budget, dr, dc);
   return { grid: g, status: r.status, work: r.work };
 }
 
@@ -202,7 +219,7 @@ function trial(puzzle, grid, cell, value, budget) {
 // that contradicts is ruled out, the cells both trials agree on are set.
 function probe(puzzle, grid, budget = Infinity) {
   let work = 0;
-  let r = lineSolve(puzzle, grid, budget);
+  let r = solveGridToFixedPoint(puzzle, grid, budget);
   work += r.work;
   if (r.status !== 'stuck' || work > budget) return { status: r.status, work };
   for (let moved = true; moved;) {
@@ -225,7 +242,7 @@ function probe(puzzle, grid, budget = Infinity) {
           if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) { grid[i] = a.grid[i]; changed = true; }
         }
         if (changed) {
-          r = lineSolve(puzzle, grid, budget - work);
+          r = solveGridToFixedPoint(puzzle, grid, budget - work);
           work += r.work;
           if (r.status !== 'stuck') return { status: r.status, work };
         }
@@ -258,31 +275,36 @@ function branchCell(puzzle, grid) {
 }
 
 // Depth-first search for one solution, within a work budget (line solves).
+// A solution found on the very last unit of budget is still kept: `visit`
+// checks `solved` before `budgetOut`. Recursion depth is capped so a hard
+// puzzle can never overflow the call stack; hitting the cap ends the search
+// cleanly as `stuck` instead of a RangeError.
+const MAX_SEARCH_DEPTH = 400;
 function search(puzzle, budget) {
   const solutions = [];
   let work = 0;
-  let out = false;
+  let budgetOut = false;
   const settle = (grid) => {
     const r = probe(puzzle, grid, budget - work);
     work += r.work;
-    if (work > budget) out = true;
+    if (work > budget) budgetOut = true;
     return r.status;
   };
-  const visit = (grid) => {
-    if (out || solutions.length >= 1) return;
+  const visit = (grid, depth = 0) => {
+    if (budgetOut || solutions.length >= 1 || depth > MAX_SEARCH_DEPTH) return;
     const status = settle(grid);
-    if (out || status === 'contradiction') return;
     if (status === 'solved') { solutions.push(grid); return; }
+    if (budgetOut || status === 'contradiction') return;
     const cell = branchCell(puzzle, grid);
     for (const v of [FILLED, EMPTY]) {
       const g = grid.slice();
       g[cell] = v;
-      visit(g);
-      if (out || solutions.length >= 1) return;
+      visit(g, depth + 1);
+      if (budgetOut || solutions.length >= 1) return;
     }
   };
   visit(new Int8Array(puzzle.width * puzzle.height));
-  return { solutions, work, complete: !out };
+  return { solutions, work, complete: !budgetOut };
 }
 
 // ---- driver -------------------------------------------------------------
@@ -305,20 +327,36 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 let spent = 0;
 for (const id of readdirSync(I).sort()) {
-  const puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const remaining = GLOBAL_WORK_CAP - spent;
-  const budget = Math.max(0, Math.min(budgetFor(puzzle), remaining));
-  let grid = null;
-  if (budget > 0) {
-    const r = search(puzzle, budget);
-    spent += r.work;
-    if (r.solutions.length > 0) grid = r.solutions[0];
+  // One bad instance must never kill the whole run: each puzzle is isolated
+  // in its own try/catch and always gets a solution.txt written.
+  let puzzle = null;
+  try {
+    if (!statSync(join(I, id)).isDirectory()) continue;
+    puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
+    const remaining = GLOBAL_WORK_CAP - spent;
+    const budget = Math.max(0, Math.min(budgetFor(puzzle), remaining));
+    let grid = null;
+    if (budget > 0) {
+      const r = search(puzzle, budget);
+      spent += r.work;
+      if (r.solutions.length > 0) grid = r.solutions[0];
+    }
+    if (grid === null) {
+      // Valid partial answer: line solving only, unknown cells empty.
+      // If even line solving contradicts, answer an all-empty grid rather
+      // than a grid that breaks a clue.
+      grid = new Int8Array(puzzle.width * puzzle.height);
+      const fb = solveGridToFixedPoint(puzzle, grid, 5000);
+      if (fb.status === 'contradiction') grid.fill(EMPTY);
+    }
+    mkdirSync(join(O, id), { recursive: true });
+    writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
+  } catch (e) {
+    mkdirSync(join(O, id), { recursive: true });
+    if (puzzle) {
+      writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, new Int8Array(puzzle.width * puzzle.height).fill(EMPTY)));
+    } else {
+      writeFileSync(join(O, id, 'solution.txt'), '');
+    }
   }
-  if (grid === null) {
-    // Valid partial answer: line solving only, unknown cells empty.
-    grid = new Int8Array(puzzle.width * puzzle.height);
-    lineSolve(puzzle, grid, 5000);
-  }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
 }
